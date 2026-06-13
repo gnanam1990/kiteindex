@@ -30,6 +30,30 @@ function clientIp(c: Context): string {
   return "unknown";
 }
 
+// True if a GraphQL HTTP response represents a failed query. Ponder's
+// graphql() middleware forces HTTP 200 on every response (including Yoga's
+// 4xx/5xx error responses), so the HTTP status carries no signal — the only
+// reliable indicator is a non-empty top-level `errors` array in the JSON
+// body. The response is cloned so reading the body here does not consume the
+// stream Hono streams back to the client.
+async function isErrorResponse(res: Response): Promise<boolean> {
+  // A 4xx/5xx that somehow slipped through is unambiguously a failure.
+  if (res.status >= 400) return true;
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!contentType.includes("json")) return false;
+  try {
+    const payload = (await res.clone().json()) as {
+      errors?: unknown;
+      data?: unknown;
+    };
+    return Array.isArray(payload.errors) && payload.errors.length > 0;
+  } catch {
+    // Unparseable body => treat as a failure so the agent isn't charged for
+    // a response we can't confirm succeeded.
+    return true;
+  }
+}
+
 function rateLimited(tier: string) {
   return (capacity: number) => ({
     error: "rate_limit_exceeded",
@@ -133,10 +157,17 @@ app.use("/graphql/paid", async (c, next) => {
 
   await next();
 
-  // Optimistic-charge refund: if Ponder's GraphQL middleware returned an
-  // error response (validation, internal, etc.), restore the credit so
+  // Optimistic-charge refund: if the query failed, restore the credit so
   // failed queries don't consume budget.
-  if (c.res.status >= 400) {
+  //
+  // We CANNOT key off c.res.status here: Ponder's graphql() middleware
+  // normalizes every response to HTTP 200 (it explicitly rewrites Yoga's
+  // 400/500 error responses to 200), so `c.res.status >= 400` is never true
+  // for a GraphQL error and the refund would never fire. The authoritative
+  // signal is the GraphQL response body — a failed query carries a non-empty
+  // top-level `errors` array. Clone the response so reading the body doesn't
+  // consume the stream that Hono sends to the client.
+  if (await isErrorResponse(c.res)) {
     refund(session.sessionId);
   }
 });
